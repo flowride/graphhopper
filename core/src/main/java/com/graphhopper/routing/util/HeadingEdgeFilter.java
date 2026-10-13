@@ -34,7 +34,7 @@ public class HeadingEdgeFilter implements EdgeFilter {
      * Calculates the heading (in degrees) of the given edge in fwd direction near the given point. If the point is
      * too far away from the edge (according to the maxDistance parameter) it returns Double.NaN.
      */
-    static double getHeadingOfGeometryNearPoint(EdgeIteratorState edgeState, GHPoint point, double maxDistance) {
+    public static double getHeadingOfGeometryNearPoint(EdgeIteratorState edgeState, GHPoint point, double maxDistance) {
         final DistanceCalc calcDist = DistanceCalcEarth.DIST_EARTH;
         double closestDistance = Double.POSITIVE_INFINITY;
         PointList points = edgeState.fetchWayGeometry(FetchMode.ALL);

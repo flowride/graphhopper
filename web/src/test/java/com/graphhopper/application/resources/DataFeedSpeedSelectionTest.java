@@ -26,15 +26,15 @@ public class DataFeedSpeedSelectionTest {
     private static final double F = DataFeedResource.LIVE_TRAFFIC_SPEED_FACTOR;
 
     @Test
-    public void prefersRelativeTimesOsmFreeflowEvenWhenAbsoluteLooksFast() {
-        // absolute 100 / rel 1 / osm 130 → 1.0 × 117 × factor
-        assertEquals(1.0 * 130 * 0.9 * F, DataFeedResource.resolveEdgeSpeedKmh(100, 1, 130), 0.001);
+    public void keepsMeasuredSpeedWhenCoefficientIsAlsoPresent() {
+        // absolute 100 / rel 1 / osm 130 → min(100, 117) × factor
+        assertEquals(Math.min(100, 130 * 0.9) * F, DataFeedResource.resolveEdgeSpeedKmh(100, 1, 130), 0.001);
     }
 
     @Test
-    public void appliesRelativeToOsmFreeflowWhenCongested() {
-        // absolute 20 / rel 0.3 / osm 50 → 0.3 × 45 × factor
-        assertEquals(0.3 * 50 * 0.9 * F, DataFeedResource.resolveEdgeSpeedKmh(20, 0.3, 50), 0.001);
+    public void keepsSlowMeasurementWhenCoefficientIsAlsoPresent() {
+        // absolute 20 / rel 0.3 / osm 50 → min(20, 45) × factor
+        assertEquals(Math.min(20, 50 * 0.9) * F, DataFeedResource.resolveEdgeSpeedKmh(20, 0.3, 50), 0.001);
     }
 
     @Test
