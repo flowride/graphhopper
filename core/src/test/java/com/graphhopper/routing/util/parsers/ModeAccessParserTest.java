@@ -170,6 +170,11 @@ class ModeAccessParserTest {
         parser.handleWayTags(edgeId, access, way, null);
         assertFalse(busAccessEnc.getBool(false, edgeId, access));
 
+        way.setTag("node_tags", Arrays.asList(Map.of("barrier", "bollard", "bollard", "rising", "motor_vehicle", "no", "bus", "yes"), Map.of()));
+        access = new ArrayEdgeIntAccess(1);
+        parser.handleWayTags(edgeId, access, way, null);
+        assertTrue(busAccessEnc.getBool(false, edgeId, access));
+
         way.setTag("node_tags", Arrays.asList(Map.of("barrier", "gate"), Map.of()));
         access = new ArrayEdgeIntAccess(1);
         parser.handleWayTags(edgeId, access, way, null);

@@ -22,15 +22,23 @@ import com.graphhopper.routing.ev.BooleanEncodedValue;
 import com.graphhopper.routing.ev.EdgeIntAccess;
 import com.graphhopper.storage.IntsRef;
 
+import java.util.Map;
 import java.util.Set;
 
 /**
- * Sets bus_lane_hint to true when the way has tags indicating a bus/PSV lane:
- * lanes:bus=*, bus:lanes=*, psv:lanes=*, busway=lane|opposite_lane|yes, or psv=yes on a road.
+ * Sets bus_lane_hint to true when the way has tags indicating a bus/PSV lane or dedicated busway.
+ * Handles both common OSM schemes documented for bus lanes: lane counts (lanes:bus/lanes:psv)
+ * and lane-dependent access values (bus:lanes/psv:lanes), including directional variants.
  */
 public class OSMBusLaneHintParser implements TagParser {
 
-    private static final Set<String> BUSWAY_LANE_VALUES = Set.of("lane", "opposite_lane", "yes", "lane;lane");
+    private static final Set<String> BUS_LANE_COUNT_KEYS = Set.of(
+            "lanes:bus", "lanes:bus:forward", "lanes:bus:backward",
+            "lanes:psv", "lanes:psv:forward", "lanes:psv:backward");
+    private static final Set<String> BUS_LANE_ACCESS_PREFIXES = Set.of("bus:lanes", "psv:lanes");
+    private static final Set<String> BUSWAY_KEYS = Set.of("busway", "busway:left", "busway:right", "busway:both");
+    private static final Set<String> BUSWAY_NEGATIVE_VALUES = Set.of("no", "none");
+    private static final Set<String> POSITIVE_LANE_ACCESS_VALUES = Set.of("yes", "designated", "official", "permissive");
 
     private final BooleanEncodedValue busLaneHintEnc;
 
@@ -46,17 +54,51 @@ public class OSMBusLaneHintParser implements TagParser {
     }
 
     static boolean hasBusLaneHint(ReaderWay way) {
-        if (way.hasTag("lanes:bus") && way.getTag("lanes:bus").length() > 0)
+        if ("busway".equals(way.getTag("highway")))
             return true;
-        if (way.hasTag("bus:lanes") && way.getTag("bus:lanes").length() > 0)
-            return true;
-        if (way.hasTag("psv:lanes") && way.getTag("psv:lanes").length() > 0)
-            return true;
-        String busway = way.getTag("busway");
-        if (busway != null && BUSWAY_LANE_VALUES.contains(busway))
-            return true;
+        for (String key : BUS_LANE_COUNT_KEYS) {
+            if (parsePositiveLaneCount(way.getTag(key)))
+                return true;
+        }
+        for (Map.Entry<String, Object> tag : way.getTags().entrySet()) {
+            if (!(tag.getValue() instanceof String))
+                continue;
+            String key = tag.getKey();
+            String value = (String) tag.getValue();
+            if (isLaneAccessKey(key) && hasPositiveLaneAccess(value))
+                return true;
+            if (BUSWAY_KEYS.contains(key) && !value.isBlank() && !BUSWAY_NEGATIVE_VALUES.contains(value))
+                return true;
+        }
         if ("yes".equals(way.getTag("psv")) && way.hasTag("highway"))
             return true;
+        return "designated".equals(way.getTag("bus")) || "designated".equals(way.getTag("psv"));
+    }
+
+    private static boolean isLaneAccessKey(String key) {
+        for (String prefix : BUS_LANE_ACCESS_PREFIXES) {
+            if (key.equals(prefix) || key.startsWith(prefix + ":"))
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean parsePositiveLaneCount(String value) {
+        if (value == null)
+            return false;
+        try {
+            return Integer.parseInt(value.trim()) > 0;
+        } catch (NumberFormatException exception) {
+            // Some ways use lanes:bus with lane-dependent values even though bus:lanes would be cleaner.
+            return hasPositiveLaneAccess(value);
+        }
+    }
+
+    private static boolean hasPositiveLaneAccess(String value) {
+        for (String laneValue : value.split("\\|")) {
+            if (POSITIVE_LANE_ACCESS_VALUES.contains(laneValue.trim()))
+                return true;
+        }
         return false;
     }
 }
