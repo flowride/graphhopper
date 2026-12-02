@@ -226,6 +226,8 @@ public class DefaultImportRegistry implements ImportRegistry {
                     ));
         else if (BikeNetwork.KEY.equals(name) || MtbNetwork.KEY.equals(name) || FootNetwork.KEY.equals(name))
             return ImportUnit.create(name, props -> RouteNetwork.create(name), null);
+        else if (BusRoute.KEY.equals(name))
+            return ImportUnit.create(name, props -> BusRoute.create(), null);
 
         else if (BusAccess.KEY.equals(name))
             return ImportUnit.create(name, props -> BusAccess.create(),

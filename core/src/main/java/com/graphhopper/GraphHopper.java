@@ -43,6 +43,7 @@ import com.graphhopper.routing.subnetwork.PrepareRoutingSubnetworks.PrepareJob;
 import com.graphhopper.routing.util.*;
 import com.graphhopper.routing.util.countryrules.CountryRuleFactory;
 import com.graphhopper.routing.util.parsers.OSMBikeNetworkTagParser;
+import com.graphhopper.routing.util.parsers.OSMBusRouteParser;
 import com.graphhopper.routing.util.parsers.OSMFootNetworkTagParser;
 import com.graphhopper.routing.util.parsers.OSMMtbNetworkTagParser;
 import com.graphhopper.routing.util.parsers.TagParser;
@@ -680,6 +681,8 @@ public class GraphHopper {
             osmParsers.addRelationTagParser(relConfig -> new OSMMtbNetworkTagParser(encodingManager.getEnumEncodedValue(MtbNetwork.KEY, RouteNetwork.class), relConfig));
         if (encodingManager.hasEncodedValue(FootNetwork.KEY))
             osmParsers.addRelationTagParser(relConfig -> new OSMFootNetworkTagParser(encodingManager.getEnumEncodedValue(FootNetwork.KEY, RouteNetwork.class), relConfig));
+        if (encodingManager.hasEncodedValue(BusRoute.KEY))
+            osmParsers.addRelationTagParser(relConfig -> new OSMBusRouteParser(encodingManager.getBooleanEncodedValue(BusRoute.KEY), relConfig));
 
         restrictionVehicleTypesByProfile.forEach((profile, restrictionVehicleTypes) -> {
             osmParsers.addRestrictionTagParser(new RestrictionTagParser(
