@@ -23,15 +23,19 @@ import com.graphhopper.routing.ev.DecimalEncodedValue;
 import com.graphhopper.routing.ev.MaxSpeed;
 import com.graphhopper.routing.ev.VehicleAccess;
 import com.graphhopper.routing.ev.VehicleSpeed;
+import com.graphhopper.routing.util.AccessFilter;
+import com.graphhopper.routing.util.DirectedEdgeFilter;
 import com.graphhopper.routing.util.EdgeFilter;
 import com.graphhopper.routing.util.EncodingManager;
+import com.graphhopper.routing.util.HeadingEdgeFilter;
 import com.graphhopper.storage.BaseGraph;
 import com.graphhopper.storage.index.LocationIndex;
 import com.graphhopper.storage.index.Snap;
+import com.graphhopper.util.AngleCalc;
 import com.graphhopper.util.EdgeIteratorState;
 import com.graphhopper.util.FetchMode;
-import com.graphhopper.util.GHUtility;
 import com.graphhopper.util.PointList;
+import com.graphhopper.util.shapes.GHPoint;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.GET;
@@ -44,11 +48,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -57,11 +59,10 @@ import java.util.concurrent.locks.ReentrantLock;
  * POST /datafeed with JSON body: [{"id":"1","points":[[lon,lat]],"value":50,"value_type":"speed","mode":"REPLACE"}, ...]
  * Points are in GeoJSON order (longitude, latitude). Each point of the polyline is snapped to find edges.
  * <p>
- * value_type: "speed" — value is the measured speed in km/h. Optional relative_speed is the TomTom
- * coefficient in [0, 1]. Per edge the freeflow reference is OSM max × 0.9 (same convention as
- * CarAverageSpeedParser). When relative_speed is present it is applied to that reference; otherwise
- * the absolute speed is capped by the reference. The result is then scaled by LIVE_TRAFFIC_SPEED_FACTOR.
- * value_type: "relative_speed" — value in [0, 1]; per-edge speed = value × freeflow reference × factor.
+ * value_type: "speed" — value is the measured speed in km/h. Optional relative_speed is kept for
+ * callers but does not replace the measurement: the stored speed is the measurement, capped by the
+ * OSM freeflow reference (max × 0.9, same convention as CarAverageSpeedParser).
+ * value_type: "relative_speed" — value in [0, 1]; per-edge speed = value × freeflow reference.
  */
 @Path("datafeed")
 public class DataFeedResource {
@@ -162,19 +163,10 @@ public class DataFeedResource {
                     continue;
                 }
 
-                // Collecter toutes les arêtes traversées par la polyline (snap de chaque point)
-                Set<Integer> edgeIds = new HashSet<>();
-                for (List<Double> p : entry.getPoints()) {
-                    if (p == null || p.size() < 2) continue;
-                    double plon = p.get(0);
-                    double plat = p.get(1);
-                    Snap snap = locationIndex.findClosest(plat, plon, EdgeFilter.ALL_EDGES);
-                    if (!snap.isValid()) continue;
-                    EdgeIteratorState edge = snap.getClosestEdge();
-                    if (edge == null) continue;
-                    edgeIds.add(edge.getEdge());
-                }
-                if (edgeIds.isEmpty()) {
+                // Snap directionnel : pour chaque point, l'arête dont le sens accessible colle au
+                // cap de la polyligne ; chaque arête retient les directions à écrire.
+                Map<Integer, boolean[]> edgeDirs = matchEdgesByDirection(locationIndex, accessEnc, entry.getPoints());
+                if (edgeDirs.isEmpty()) {
                     errNoSnap++;
                     logger.warn("Datafeed error [no_snap]: {} — no edge found along polyline", entryCtx);
                     continue;
@@ -186,15 +178,17 @@ public class DataFeedResource {
                 Double segmentMaxSpeed = null;
                 double segmentSpeedForDisplay = Double.NaN;
                 double maxStorable = speedEnc.getMaxOrMaxStorableDecimal();
-                for (Integer edgeId : edgeIds) {
-                    EdgeIteratorState state = graph.getEdgeIteratorState(edgeId, Integer.MIN_VALUE);
+                for (Map.Entry<Integer, boolean[]> matched : edgeDirs.entrySet()) {
+                    EdgeIteratorState state = graph.getEdgeIteratorState(matched.getKey(), Integer.MIN_VALUE);
                     if (state == null) continue;
                     double osmSpeed = readOsmMaxSpeedKmh(maxSpeedEnc, graph, state);
                     double speed = resolveEdgeSpeedKmh(absoluteForResolve, relativeForResolve, osmSpeed);
                     if (!Double.isFinite(speed) || speed < 0) continue;
                     // Une mesure nulle fermerait l'arête ; on garde un plancher roulant.
                     speed = Math.max(MIN_TRAFFIC_SPEED_KMH, Math.min(speed, maxStorable));
-                    GHUtility.setSpeed(speed, speed, accessEnc, speedEnc, state);
+                    boolean[] dirs = matched.getValue();
+                    if (dirs[0]) state.set(speedEnc, speed);
+                    if (dirs[1] && speedEnc.isStoreTwoDirections()) state.setReverse(speedEnc, speed);
                     if (Double.isNaN(segmentSpeedForDisplay)) {
                         segmentSpeedForDisplay = speed;
                         if (Double.isFinite(osmSpeed)) segmentMaxSpeed = osmSpeed;
@@ -211,7 +205,7 @@ public class DataFeedResource {
                     }
                 }
                 if (coords == null || coords.size() < 2) {
-                    Integer firstEdgeId = edgeIds.iterator().next();
+                    Integer firstEdgeId = edgeDirs.keySet().iterator().next();
                     EdgeIteratorState state = graph.getEdgeIteratorState(firstEdgeId, Integer.MIN_VALUE);
                     if (state != null) {
                         PointList pl = state.fetchWayGeometry(FetchMode.ALL);
@@ -226,7 +220,7 @@ public class DataFeedResource {
                 if (coords != null && coords.size() >= 2) {
                     roadSegments.add(new TrafficSegment(coords, segmentSpeedForDisplay, segmentMaxSpeed));
                 }
-                updated += edgeIds.size();
+                updated += edgeDirs.size();
             }
             int errors = errNoPoints + errBadValue + errBadFormat + errNoSnap + errNoEdge;
             logger.info("Datafeed: updated {} edges, {} errors (no_points:{}, bad_value:{}, bad_format:{}, no_snap:{}, no_edge:{})",
@@ -243,15 +237,139 @@ public class DataFeedResource {
     /** Plancher pour ne pas retirer l'arête du graphe quand la mesure est nulle. */
     private static final double MIN_TRAFFIC_SPEED_KMH = 5.0;
     /**
+     * Tolérance cap polyligne ↔ géométrie d'arête pour le matching directionnel.
+     * La chaussée opposée diffère de ~180°, donc 60° rejette le mauvais sens tout en
+     * absorbant les virages et la géométrie simplifiée des tuiles z14.
+     */
+    static final double DIRECTION_TOLERANCE_DEG = 60;
+    /**
+     * Distance max point↔arête pour le calcul du cap de géométrie. Deux chaussées
+     * séparées sont typiquement à 10–20 m : un point à mi-chemin reste couvert.
+     */
+    private static final double MAX_SNAP_HEADING_DISTANCE_M = 30;
+
+    /**
+     * Snape chaque point de la polyligne et retourne, par arête, les directions à
+     * mettre à jour ([0]=fwd, [1]=bwd).
+     *
+     * La géométrie TomTom suit le sens de roulage : sur chaussées séparées (autoroute,
+     * corniches) un point peut être plus proche de la chaussée opposée — sans le cap de
+     * la polyligne le snap écrivait la vitesse sur le mauvais sens (constaté 2026-10-13,
+     * Moyenne Corniche vers Monaco). La vitesse n'est donc écrite que dans le sens qui
+     * correspond au cap ; quand le cap est indéterminé, on retombe sur toutes les
+     * directions accessibles (comportement d'avant).
+     *
+     * Snap limité aux arêtes déjà accessibles au véhicule : sans ce filtre, un point
+     * tombé sur une voie bus/piétonne ou une poche subnetwork recevait quand même une
+     * vitesse, et les requêtes /route pouvaient ensuite snapper sur une arête orpheline
+     * (Connection between locations not found — constaté le 2026-10-13 à l'est de
+     * l'aéroport de Nice, Promenade des Anglais).
+     */
+    static Map<Integer, boolean[]> matchEdgesByDirection(LocationIndex locationIndex,
+                                                       BooleanEncodedValue accessEnc,
+                                                       List<List<Double>> pts) {
+        Map<Integer, boolean[]> edgeDirs = new LinkedHashMap<>(); // edgeId → [fwd, bwd]
+        EdgeFilter carAccessible = AccessFilter.allEdges(accessEnc);
+        DirectedEdgeFilter carDirAccess = (e, reverse) ->
+                reverse ? e.getReverse(accessEnc) : e.get(accessEnc);
+        for (int i = 0; i < pts.size(); i++) {
+            List<Double> p = pts.get(i);
+            if (p == null || p.size() < 2) continue;
+            double plon = p.get(0);
+            double plat = p.get(1);
+            double heading = polylineHeading(pts, i);
+            GHPoint ghPoint = new GHPoint(plat, plon);
+            Snap snap;
+            if (Double.isFinite(heading)) {
+                EdgeFilter sameDirection = edge -> {
+                    double h = HeadingEdgeFilter.getHeadingOfGeometryNearPoint(
+                            edge, ghPoint, MAX_SNAP_HEADING_DISTANCE_M);
+                    if (Double.isNaN(h)) return false;
+                    return angleDiffDeg(h, heading) <= DIRECTION_TOLERANCE_DEG && carDirAccess.accept(edge, false)
+                            || angleDiffDeg(h + 180, heading) <= DIRECTION_TOLERANCE_DEG && carDirAccess.accept(edge, true);
+                };
+                snap = locationIndex.findClosest(plat, plon, sameDirection);
+                if (!snap.isValid()) snap = locationIndex.findClosest(plat, plon, carAccessible);
+            } else {
+                snap = locationIndex.findClosest(plat, plon, carAccessible);
+            }
+            if (!snap.isValid()) continue;
+            EdgeIteratorState edge = snap.getClosestEdge();
+            if (edge == null) continue;
+            boolean[] dirs = edgeDirs.computeIfAbsent(edge.getEdge(), k -> new boolean[2]);
+            double h = HeadingEdgeFilter.getHeadingOfGeometryNearPoint(
+                    edge, ghPoint, MAX_SNAP_HEADING_DISTANCE_M);
+            boolean fwd = Double.isFinite(h) && Double.isFinite(heading)
+                    && angleDiffDeg(h, heading) <= DIRECTION_TOLERANCE_DEG && edge.get(accessEnc);
+            boolean bwd = Double.isFinite(h) && Double.isFinite(heading)
+                    && angleDiffDeg(h + 180, heading) <= DIRECTION_TOLERANCE_DEG && edge.getReverse(accessEnc);
+            if (!fwd && !bwd) {
+                // Cap absent ou ambigu : toutes les directions réellement accessibles.
+                fwd = edge.get(accessEnc);
+                bwd = edge.getReverse(accessEnc);
+            }
+            dirs[0] |= fwd;
+            dirs[1] |= bwd;
+        }
+        return edgeDirs;
+    }
+
+    /** Différence circulaire entre deux caps en degrés (0–180). */
+    static double angleDiffDeg(double a, double b) {
+        double d = Math.abs(a - b) % 360;
+        return d > 180 ? 360 - d : d;
+    }
+
+    private static boolean sameXY(List<Double> a, List<Double> b) {
+        return a.get(0).equals(b.get(0)) && a.get(1).equals(b.get(1));
+    }
+
+    private static double azimuthDeg(List<Double> from, List<Double> to) {
+        return AngleCalc.ANGLE_CALC.calcAzimuth(from.get(1), from.get(0), to.get(1), to.get(0));
+    }
+
+    /**
+     * Cap de circulation de la polyligne autour du point i (azimut en degrés), NaN si
+     * indéterminable (point isolé). Points voisins non dupliqués pour lisser les virages.
+     */
+    private static double polylineHeading(List<List<Double>> pts, int i) {
+        List<Double> cur = pts.get(i);
+        List<Double> prev = null;
+        for (int j = i - 1; j >= 0; j--) {
+            List<Double> q = pts.get(j);
+            if (q != null && q.size() >= 2 && !sameXY(q, cur)) {
+                prev = q;
+                break;
+            }
+        }
+        List<Double> next = null;
+        for (int j = i + 1; j < pts.size(); j++) {
+            List<Double> q = pts.get(j);
+            if (q != null && q.size() >= 2 && !sameXY(q, cur)) {
+                next = q;
+                break;
+            }
+        }
+        if (prev != null && next != null) return azimuthDeg(prev, next);
+        if (next != null) return azimuthDeg(cur, next);
+        if (prev != null) return azimuthDeg(prev, cur);
+        return Double.NaN;
+    }
+    /**
      * Same factor as CarAverageSpeedParser.applyMaxSpeed: import freeflow is maxspeed × 0.9.
      */
     static final double OSM_FREEFLOW_FACTOR = 0.9;
     /**
-     * Extra conservatism so live routes stay closer to TomTom calculateRoute when flow tiles look free.
-     * Tunable constant: change only this value if Nice→museum still drifts after a re-push.
-     * Calibrated to 0.45 after 0.70 still left live ~15 min faster than TomTom on green tiles.
+     * Scales the measured TomTom speed written on an edge. The measurement is already capped by
+     * OSM freeflow. 1.0 left airport→Monaco about 6 min faster than TomTom calculateRoute (link
+     * speeds omit junction delay). 0.45 did the opposite and stretched 39 min to about 51 min.
+     * 0.85 is the factor that brings that trip back to the TomTom duration.
      */
-    static final double LIVE_TRAFFIC_SPEED_FACTOR = 0.45;
+    static final double LIVE_TRAFFIC_SPEED_FACTOR = 0.85;
+    /**
+     * Map color compares the stored speed to OSM freeflow (max × 0.9). With the factor at 1 this
+     * is the share of the legal freeflow actually driven.
+     */
 
     /**
      * OSM max speed of one edge, or NaN when the encoded value is missing or not a plausible limit.
@@ -282,9 +400,9 @@ public class DataFeedResource {
 
     /**
      * Chooses the speed written on an edge.
-     * When a TomTom coefficient is present it is applied to the freeflow reference (OSM max × 0.9).
-     * Otherwise an absolute measurement is capped by that reference.
-     * The candidate is then scaled by {@link #LIVE_TRAFFIC_SPEED_FACTOR}.
+     * A TomTom measurement in km/h is kept and capped by the freeflow reference (OSM max × 0.9),
+     * including when a coefficient is also present. The coefficient is used only when the feed
+     * has no measurement. The candidate is then scaled by {@link #LIVE_TRAFFIC_SPEED_FACTOR}.
      *
      * @param absoluteSpeedKmh - measured speed in km/h, or NaN when the feed only has a coefficient
      * @param relativeSpeed - TomTom coefficient in [0, 1], or NaN when absent
@@ -298,10 +416,10 @@ public class DataFeedResource {
         double osmRef = freeflowReferenceKmh(osmSpeedKmh);
 
         double candidate;
-        if (hasRelative) {
-            candidate = relativeSpeed * osmRef;
-        } else if (hasAbsolute) {
+        if (hasAbsolute) {
             candidate = hasOsm ? Math.min(absoluteSpeedKmh, osmRef) : absoluteSpeedKmh;
+        } else if (hasRelative) {
+            candidate = relativeSpeed * osmRef;
         } else {
             return Double.NaN;
         }
@@ -366,20 +484,40 @@ public class DataFeedResource {
                 coords.add(List.of(c[0], c[1]));
             }
             double refSpeed = (seg.maxSpeed != null && seg.maxSpeed > 0) ? seg.maxSpeed : MAX_SPEED_KMH;
-            double rel = Math.min(1.0, Math.max(0.0, seg.value / refSpeed));
+            double rel = trafficColorRatio(seg.value, refSpeed);
             String color = speedToHexColor(rel);
+            // Map.of forbids null values; max_speed is often absent on unclassified edges.
+            Map<String, Object> props = new LinkedHashMap<>();
+            props.put("value", seg.value);
+            props.put("relative_speed", rel);
+            if (seg.maxSpeed != null) {
+                props.put("max_speed", seg.maxSpeed);
+            }
+            props.put("color", color);
             features.add(Map.of(
                     "type", "Feature",
                     "geometry", Map.of("type", "LineString", "coordinates", coords),
-                    "properties", Map.of(
-                            "value", seg.value,
-                            "relative_speed", rel,
-                            "max_speed", seg.maxSpeed,
-                            "color", color
-                    )
+                    "properties", props
             ));
         }
         return Map.of("type", "FeatureCollection", "features", features);
+    }
+
+    /**
+     * Color position in [0, 1] for a stored live speed against OSM freeflow (max × 0.9).
+     * Divides out {@link #LIVE_TRAFFIC_SPEED_FACTOR}, so the paint follows the measured speed
+     * against OSM freeflow and not the duration calibration.
+     *
+     * @param speedKmh - stored live speed in km/h
+     * @param osmOrDefaultMaxKmh - OSM max, or 120 when the edge has no limit
+     * @return 0 = red, 1 = green
+     */
+    static double trafficColorRatio(double speedKmh, double osmOrDefaultMaxKmh) {
+        double storedFreeflow = osmOrDefaultMaxKmh * OSM_FREEFLOW_FACTOR * LIVE_TRAFFIC_SPEED_FACTOR;
+        if (!(storedFreeflow > 0) || !Double.isFinite(speedKmh) || speedKmh < 0) {
+            return 0;
+        }
+        return Math.min(1.0, Math.max(0.0, speedKmh / storedFreeflow));
     }
 
     /** Même dégradé que tomtom-tiles.html : rouge → orange → vert. */
@@ -416,9 +554,8 @@ public class DataFeedResource {
     /**
      * DTO for one datafeed entry. JSON: id, points (array of [lon,lat]), value, value_type, mode,
      * and optional relative_speed when value_type is speed.
-     * value_type "speed" = measured km/h. With relative_speed, speed = relative × (OSM max × 0.9)
-     * × LIVE_TRAFFIC_SPEED_FACTOR; without relative, absolute is capped by that freeflow reference
-     * then scaled by the same factor.
+     * value_type "speed" = measured km/h, capped by OSM freeflow (max × 0.9) when that limit is known.
+     * A companion relative_speed does not replace the measurement.
      * value_type "relative_speed" = coefficient in [0, 1], applied as value × freeflow × factor.
      */
     public static class DataFeedEntry {

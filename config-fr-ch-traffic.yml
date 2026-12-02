@@ -48,7 +48,7 @@ graphhopper:
 
   profiles_lm: []
 
-  graph.encoded_values: car_access, car_average_speed, road_access, road_class, road_environment, max_speed, surface, curvature, average_slope, bus_access, bus_lane_hint, max_weight, max_width, max_height, ferry_speed, boat_access, boat_average_speed
+  graph.encoded_values: car_access, car_average_speed, road_access, road_class, road_environment, max_speed, surface, curvature, average_slope, bus_access, bus_lane_hint, bus_route, max_weight, max_width, max_height, ferry_speed, boat_access, boat_average_speed
 
   prepare.ch.threads: 8
 
