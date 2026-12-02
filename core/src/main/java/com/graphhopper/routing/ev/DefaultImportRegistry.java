@@ -228,6 +228,8 @@ public class DefaultImportRegistry implements ImportRegistry {
             return ImportUnit.create(name, props -> RouteNetwork.create(name), null);
         else if (BusRoute.KEY.equals(name))
             return ImportUnit.create(name, props -> BusRoute.create(), null);
+        else if (name.matches("bus_line_[1-4]"))
+            return ImportUnit.create(name, props -> new IntEncodedValueImpl(name, 8, false), null);
 
         else if (BusAccess.KEY.equals(name))
             return ImportUnit.create(name, props -> BusAccess.create(),
